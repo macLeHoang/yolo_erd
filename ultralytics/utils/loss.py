@@ -1,4 +1,4 @@
-# Ultralytics YOLO 🚀, AGPL-3.0 license
+# Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
 
 import torch
 from torch import Tensor
@@ -194,8 +194,7 @@ class v8DetectionLoss:
             out = torch.zeros(batch_size, counts.max(), ne - 1, device=self.device)
             for j in range(batch_size):
                 matches = i == j
-                n = matches.sum()
-                if n:
+                if n := matches.sum():
                     out[j, :n] = targets[matches, 1:]
             out[..., 1:5] = xywh2xyxy(out[..., 1:5].mul_(scale_tensor))
         return out
@@ -233,8 +232,11 @@ class v8DetectionLoss:
 
         # Pboxes
         pred_bboxes = self.bbox_decode(anchor_points, pred_distri)  # xyxy, (b, h*w, 4)
+        # dfl_conf = pred_distri.view(batch_size, -1, 4, self.reg_max).detach().softmax(-1)
+        # dfl_conf = (dfl_conf.amax(-1).mean(-1) + dfl_conf.amax(-1).amin(-1)) / 2
 
         _, target_bboxes, target_scores, fg_mask, _ = self.assigner(
+            # pred_scores.detach().sigmoid() * 0.8 + dfl_conf.unsqueeze(-1) * 0.2,
             pred_scores.detach().sigmoid(),
             (pred_bboxes.detach() * stride_tensor).type(gt_bboxes.dtype),
             anchor_points * stride_tensor,
@@ -300,7 +302,7 @@ class v8SegmentationLoss(v8DetectionLoss):
             raise TypeError(
                 "ERROR ❌ segment dataset incorrectly formatted or not a segment dataset.\n"
                 "This error can occur when incorrectly training a 'segment' model on a 'detect' dataset, "
-                "i.e. 'yolo train model=yolov8n-seg.pt data=coco8.yaml'.\nVerify your dataset is a "
+                "i.e. 'yolo train model=yolo11n-seg.pt data=coco8.yaml'.\nVerify your dataset is a "
                 "correctly formatted 'segment' dataset using 'data=coco8-seg.yaml' "
                 "as an example.\nSee https://docs.ultralytics.com/datasets/segment/ for help."
             ) from e
@@ -554,9 +556,8 @@ class v8PoseLoss(v8DetectionLoss):
             pred_kpts (torch.Tensor): Predicted keypoints, shape (BS, N_anchors, N_kpts_per_object, kpts_dim).
 
         Returns:
-            (tuple): Returns a tuple containing:
-                - kpts_loss (torch.Tensor): The keypoints loss.
-                - kpts_obj_loss (torch.Tensor): The keypoints object loss.
+            kpts_loss (torch.Tensor): The keypoints loss.
+            kpts_obj_loss (torch.Tensor): The keypoints object loss.
         """
         batch_idx = batch_idx.flatten()
         batch_size = len(masks)
@@ -607,6 +608,7 @@ class v8ClassificationLoss:
 
     def __call__(self, preds, batch):
         """Compute the classification loss between predictions and true labels."""
+        preds = preds[1] if isinstance(preds, (list, tuple)) else preds
         loss = F.cross_entropy(preds, batch["cls"], reduction="mean")
         loss_items = loss.detach()
         return loss, loss_items
@@ -632,8 +634,7 @@ class v8OBBLoss(v8DetectionLoss):
             out = torch.zeros(batch_size, counts.max(), 6, device=self.device)
             for j in range(batch_size):
                 matches = i == j
-                n = matches.sum()
-                if n:
+                if n := matches.sum():
                     bboxes = targets[matches, 2:]
                     bboxes[..., :4].mul_(scale_tensor)
                     out[j, :n] = torch.cat([targets[matches, 1:2], bboxes], dim=-1)
@@ -670,7 +671,7 @@ class v8OBBLoss(v8DetectionLoss):
             raise TypeError(
                 "ERROR ❌ OBB dataset incorrectly formatted or not a OBB dataset.\n"
                 "This error can occur when incorrectly training a 'OBB' model on a 'detect' dataset, "
-                "i.e. 'yolo train model=yolov8n-obb.pt data=dota8.yaml'.\nVerify your dataset is a "
+                "i.e. 'yolo train model=yolo11n-obb.pt data=dota8.yaml'.\nVerify your dataset is a "
                 "correctly formatted 'OBB' dataset using 'data=dota8.yaml' "
                 "as an example.\nSee https://docs.ultralytics.com/datasets/obb/ for help."
             ) from e
@@ -745,7 +746,6 @@ class E2EDetectLoss:
         one2one = preds["one2one"]
         loss_one2one = self.one2one(one2one, batch)
         return loss_one2many[0] + loss_one2one[0], loss_one2many[1] + loss_one2one[1]
-
 
 @weighted_loss
 def knowledge_distillation_kl_div_loss(pred,
@@ -949,12 +949,12 @@ class QualityFocalLoss(nn.Module):
             avg_factor=avg_factor)
         return loss_cls
 
-
 class v8ERDDetectionLoss:
     def __init__(
             self, 
             model, 
             add_on_indexes=None,
+            ignore_distill_indexes=None,
             tal_topk=10,
             nc_origin=80,
             t_stride=None,
@@ -985,6 +985,7 @@ class v8ERDDetectionLoss:
         self.t_stride = t_stride
 
         self.add_on_indexes = add_on_indexes
+        self.ignore_distill_indexes = ignore_distill_indexes
 
 
     def preprocess(self, targets, batch_size, scale_tensor):
@@ -1097,14 +1098,17 @@ class v8ERDDetectionLoss:
         ################################ Distill Loss #################################################
         # distill_loss = torch.zeros(3, device=self.device)  # box, cls, dfl=0
 
+        # get all distill indexes that are not ignored
+        distill_indexes = torch.tensor([i for i in range(self.nc_origin) if i not in self.ignore_distill_indexes]).long()
+
         t_feats = t_preds[1] if isinstance(t_preds, tuple) else t_preds
         t_feats = [t_feat for t_feat in t_feats]
         t_pred_distri, t_pred_scores = torch.cat([xi.view(t_feats[0].shape[0], self.t_no, -1) for xi in t_feats], 2).split(
             (self.reg_max * 4, self.nc_origin), 1)
         
-        t_pred_scores = t_pred_scores.permute(0, 2, 1).contiguous() # [1, 8400, nc]
+        t_pred_scores = (t_pred_scores.permute(0, 2, 1).contiguous())[:, :, distill_indexes] # [1, 8400, nc]
         t_pred_distri = t_pred_distri.permute(0, 2, 1).contiguous() # [1, 8400, 64]
-        s_pred_scores = pred_scores[:, :, :self.nc_origin]
+        s_pred_scores = (pred_scores[:, :, :self.nc_origin])[:, :, distill_indexes]
 
         # Get techer's valid boxes
         t_anchor_points, t_stride_tensor = make_anchors(t_feats, self.t_stride, 0.5)
@@ -1155,7 +1159,7 @@ class v8ERDDetectionLoss:
             s_topk_bbox_corner = nms_topk_s_bbox_distri[i].reshape(-1, self.reg_max)
             t_topk_bbox_corner = nms_topk_t_bbox_distri[i].reshape(-1, self.reg_max)
 
-            weight_targets = topk_s_pred_scores[i].reshape(-1, self.nc_origin).detach().sigmoid()
+            weight_targets = topk_s_pred_scores[i].reshape(-1, distill_indexes.size(0)).detach().sigmoid()
             weight_targets = weight_targets.max(dim=1)[0][topk_t_bbox_preds_nms_idx[i]]
 
             loss[3] += self.hyp.distill_weight * self.kdl(
@@ -1169,8 +1173,8 @@ class v8ERDDetectionLoss:
 
 
 class v8ERDSegmentationLoss(v8ERDDetectionLoss):
-    def __init__(self, model, add_on_indexes=None, tal_topk=10, nc_origin=80, t_stride=None):
-        super().__init__(model, add_on_indexes, tal_topk, nc_origin, t_stride)
+    def __init__(self, model, add_on_indexes=None, ignore_distill_indexes=None, tal_topk=10, nc_origin=80, t_stride=None):
+        super().__init__(model, add_on_indexes, ignore_distill_indexes, tal_topk, nc_origin, t_stride)
 
         self.overlap = model.args.overlap_mask
 
@@ -1288,14 +1292,18 @@ class v8ERDSegmentationLoss(v8ERDDetectionLoss):
         
         ################################ Distill Loss #################################################
         # distill_loss = torch.zeros(3, device=self.device)  # box, cls, dfl=0
+
+        # get all distill indexes that are not ignored
+        distill_indexes = torch.tensor([i for i in range(self.nc_origin) if i not in self.ignore_distill_indexes]).long()
+
         t_feats, t_pred_masks, t_proto = t_preds if len(t_preds) == 3 else t_preds[1]
         t_pred_distri, t_pred_scores = torch.cat([xi.view(t_feats[0].shape[0], self.t_no, -1) for xi in t_feats], 2).split(
             (self.reg_max * 4, self.nc_origin), 1)
         
-        t_pred_scores = t_pred_scores.permute(0, 2, 1).contiguous() # [1, 8400, nc]
+        t_pred_scores = t_pred_scores.permute(0, 2, 1).contiguous()[:, :, distill_indexes] # [1, 8400, nc]
         t_pred_distri = t_pred_distri.permute(0, 2, 1).contiguous() # [1, 8400, 64]
         t_pred_masks = t_pred_masks.permute(0, 2, 1).contiguous() # [1, 8400, 32]
-        s_pred_scores = pred_scores[:, :, :self.nc_origin]
+        s_pred_scores = (pred_scores[:, :, :self.nc_origin])[:, :, distill_indexes]
 
         # Get techer's valid boxes
         t_anchor_points, t_stride_tensor = make_anchors(t_feats, self.t_stride, 0.5)

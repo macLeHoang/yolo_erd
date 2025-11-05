@@ -1,9 +1,9 @@
-# Ultralytics YOLO 🚀, AGPL-3.0 license
+# Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
 
 from copy import copy
 
 from ultralytics.models import yolo
-from ultralytics.nn.tasks import SegmentationModel, SegmentationModelERD
+from ultralytics.nn.tasks import SegmentationModel
 from ultralytics.utils import DEFAULT_CFG, RANK
 from ultralytics.utils.plotting import plot_images, plot_results
 
@@ -16,7 +16,7 @@ class SegmentationTrainer(yolo.detect.DetectionTrainer):
         ```python
         from ultralytics.models.yolo.segment import SegmentationTrainer
 
-        args = dict(model="yolov8n-seg.pt", data="coco8-seg.yaml", epochs=3)
+        args = dict(model="yolo11n-seg.pt", data="coco8-seg.yaml", epochs=3)
         trainer = SegmentationTrainer(overrides=args)
         trainer.train()
         ```
@@ -38,7 +38,8 @@ class SegmentationTrainer(yolo.detect.DetectionTrainer):
                 verbose=verbose and RANK == -1,
                 t_model_nc=self.Continuous.model[-1].nc,
                 t_stride=self.Continuous.model[-1].stride, 
-                add_on_indexs=self.add_on_indexes
+                add_on_indexs=self.add_on_indexes,
+                ignore_distill_indexes=self.ignore_distill_indexes
             )
             if weights:
                 model.load(weights, ori_nc=self.Continuous.model[-1].nc)

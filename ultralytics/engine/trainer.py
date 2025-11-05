@@ -1,9 +1,9 @@
-# Ultralytics YOLO 🚀, AGPL-3.0 license
+# Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
 """
 Train a model on a dataset.
 
 Usage:
-    $ yolo mode=train model=yolov8n.pt data=coco8.yaml imgsz=640 epochs=100 batch=16
+    $ yolo mode=train model=yolo11n.pt data=coco8.yaml imgsz=640 epochs=100 batch=16
 """
 
 import gc
@@ -12,9 +12,10 @@ import os
 import subprocess
 import time
 import warnings
-from copy import deepcopy
+from copy import copy, deepcopy
 from datetime import datetime, timedelta
 from pathlib import Path
+import json
 
 import numpy as np
 import torch
@@ -24,6 +25,7 @@ from torch import nn, optim
 from ultralytics.cfg import get_cfg, get_save_dir
 from ultralytics.data.utils import check_cls_dataset, check_det_dataset
 from ultralytics.nn.tasks import attempt_load_one_weight, attempt_load_weights
+
 from ultralytics.utils import (
     DEFAULT_CFG,
     LOCAL_RANK,
@@ -52,6 +54,7 @@ from ultralytics.utils.torch_utils import (
     select_device,
     strip_optimizer,
     torch_distributed_zero_first,
+    unset_deterministic,
 )
 
 
@@ -118,7 +121,7 @@ class BaseTrainer:
         self.save_period = self.args.save_period
 
         self.batch_size = self.args.batch
-        self.epochs = self.args.epochs
+        self.epochs = self.args.epochs or 100  # in case users accidentally pass epochs=None with timed training
         self.start_epoch = 0
         if RANK == -1:
             print_args(vars(self.args))
@@ -128,7 +131,7 @@ class BaseTrainer:
             self.args.workers = 0  # faster CPU training as time dominated by inference, not dataloading
 
         # Model and Dataset
-        self.model = check_model_file_from_stem(self.args.model)  # add suffix, i.e. yolov8n -> yolov8n.pt
+        self.model = check_model_file_from_stem(self.args.model)  # add suffix, i.e. yolo11n -> yolo11n.pt
         with torch_distributed_zero_first(LOCAL_RANK):  # avoid auto-downloading dataset multiple times
             self.trainset, self.testset = self.get_dataset()
         self.ema = None
@@ -153,12 +156,21 @@ class BaseTrainer:
         self.callbacks = _callbacks or callbacks.get_default_callbacks()
         if RANK in {-1, 0}:
             callbacks.add_integration_callbacks(self)
-        
-        # ERD
-        self.Continuous = overrides["Continuous"] # t_model
-        overrides.pop("Continuous")
 
-        self.add_on_indexes = self.data["add_on_indexes"]
+        # ERD
+        self.Continuous = overrides.get("Continuous", None)
+        if self.Continuous:
+            overrides.pop("Continuous")
+            self.add_on_indexes = self.data["add_on_indexes"]
+            self.ignore_distill_indexes = self.data["ignore_distill_indexes"]
+
+        # EWC
+        ewc = overrides.get("EWC")
+        if ewc:
+            self.EWC = self.preprare_fisher(ewc)
+        else:
+            self.EWC = None
+
 
     def add_callback(self, event: str, callback):
         """Appends the given callback."""
@@ -202,7 +214,7 @@ class BaseTrainer:
             # Command
             cmd, file = generate_ddp_command(world_size, self)
             try:
-                LOGGER.info(f'{colorstr("DDP:")} debug command {" ".join(cmd)}')
+                LOGGER.info(f"{colorstr('DDP:')} debug command {' '.join(cmd)}")
                 subprocess.run(cmd, check=True)
             except Exception as e:
                 raise e
@@ -262,7 +274,7 @@ class BaseTrainer:
                     "See ultralytics.engine.trainer for customization of frozen layers."
                 )
                 v.requires_grad = True
-            
+        
         if self.Continuous is not None:
             LOGGER.info("Loadding Continuous model weights...")
             t_weights, t_ckpt = attempt_load_one_weight(self.Continuous.pt_path)
@@ -297,12 +309,7 @@ class BaseTrainer:
 
         # Batch size
         if self.batch_size < 1 and RANK == -1:  # single-GPU only, estimate best batch size
-            self.args.batch = self.batch_size = check_train_batch_size(
-                model=self.model,
-                imgsz=self.args.imgsz,
-                amp=self.amp,
-                batch=self.batch_size,
-            )
+            self.args.batch = self.batch_size = self.auto_batch()
 
         # Dataloaders
         batch_size = self.batch_size // max(world_size, 1)
@@ -314,7 +321,7 @@ class BaseTrainer:
             )
             self.validator = self.get_validator()
             metric_keys = self.validator.metrics.keys + self.label_loss_items(prefix="val")
-            self.metrics = dict(zip(metric_keys, [0] * len(metric_keys)))      
+            self.metrics = dict(zip(metric_keys, [0] * len(metric_keys)))
             self.ema = ModelEMA(self.model)
             if self.args.plots:
                 self.plot_training_labels()
@@ -352,10 +359,10 @@ class BaseTrainer:
         self.train_time_start = time.time()
         self.run_callbacks("on_train_start")
         LOGGER.info(
-            f'Image sizes {self.args.imgsz} train, {self.args.imgsz} val\n'
-            f'Using {self.train_loader.num_workers * (world_size or 1)} dataloader workers\n'
+            f"Image sizes {self.args.imgsz} train, {self.args.imgsz} val\n"
+            f"Using {self.train_loader.num_workers * (world_size or 1)} dataloader workers\n"
             f"Logging results to {colorstr('bold', self.save_dir)}\n"
-            f'Starting training for ' + (f"{self.args.time} hours..." if self.args.time else f"{self.epochs} epochs...")
+            f"Starting training for " + (f"{self.args.time} hours..." if self.args.time else f"{self.epochs} epochs...")
         )
         if self.args.close_mosaic:
             base_idx = (self.epochs - self.args.close_mosaic) * nb
@@ -379,6 +386,8 @@ class BaseTrainer:
                 self.train_loader.reset()
 
             if RANK in {-1, 0}:
+                if self.EWC is not None:
+                    self.label_loss_items += ("epoch_loss", )
                 LOGGER.info(self.progress_string())
                 pbar = TQDM(enumerate(self.train_loader), total=nb)
             self.tloss = None
@@ -405,6 +414,12 @@ class BaseTrainer:
                         self.loss, self.loss_items = self.model(batch, t_preds=t_preds)
                     else:
                         self.loss, self.loss_items = self.model(batch)
+                    
+                    if self.EWC is not None:
+                        self.epoch_loss = self.args.importance * self.penalty(self.model)
+                        self.loss += self.epoch_loss
+                        self.loss_items = torch.cat([self.loss_items, self.epoch_loss.view(-1)])
+
                     if RANK != -1:
                         self.loss *= world_size
                     self.tloss = (
@@ -491,16 +506,25 @@ class BaseTrainer:
 
         if RANK in {-1, 0}:
             # Do final val with best.pt
-            LOGGER.info(
-                f"\n{epoch - self.start_epoch + 1} epochs completed in "
-                f"{(time.time() - self.train_time_start) / 3600:.3f} hours."
-            )
+            seconds = time.time() - self.train_time_start
+            LOGGER.info(f"\n{epoch - self.start_epoch + 1} epochs completed in {seconds / 3600:.3f} hours.")
             self.final_eval()
             if self.args.plots:
                 self.plot_metrics()
             self.run_callbacks("on_train_end")
         self._clear_memory()
+        unset_deterministic()
         self.run_callbacks("teardown")
+
+    def auto_batch(self, max_num_obj=0):
+        """Get batch size by calculating memory occupation of model."""
+        return check_train_batch_size(
+            model=self.model,
+            imgsz=self.args.imgsz,
+            amp=self.amp,
+            batch=self.batch_size,
+            max_num_obj=max_num_obj,
+        )  # returns batch size
 
     def _get_memory(self):
         """Get accelerator memory utilization in GB."""
@@ -526,7 +550,7 @@ class BaseTrainer:
         """Read results.csv into a dict using pandas."""
         import pandas as pd  # scope for faster 'import ultralytics'
 
-        return {k.strip(): v for k, v in pd.read_csv(self.csv).to_dict(orient="list").items()}
+        return pd.read_csv(self.csv).to_dict(orient="list")
 
     def save_model(self):
         """Save model training checkpoints with additional metadata."""
@@ -560,6 +584,8 @@ class BaseTrainer:
             self.best.write_bytes(serialized_ckpt)  # save best.pt
         if (self.save_period > 0) and (self.epoch % self.save_period == 0):
             (self.wdir / f"epoch{self.epoch}.pt").write_bytes(serialized_ckpt)  # save epoch, i.e. 'epoch3.pt'
+        # if self.args.close_mosaic and self.epoch == (self.epochs - self.args.close_mosaic - 1):
+        #    (self.wdir / "last_mosaic.pt").write_bytes(serialized_ckpt)  # save mosaic checkpoint
 
     def get_dataset(self):
         """
@@ -674,10 +700,11 @@ class BaseTrainer:
     def save_metrics(self, metrics):
         """Saves training metrics to a CSV file."""
         keys, vals = list(metrics.keys()), list(metrics.values())
-        n = len(metrics) + 1  # number of cols
-        s = "" if self.csv.exists() else (("%23s," * n % tuple(["epoch"] + keys)).rstrip(",") + "\n")  # header
+        n = len(metrics) + 2  # number of cols
+        s = "" if self.csv.exists() else (("%s," * n % tuple(["epoch", "time"] + keys)).rstrip(",") + "\n")  # header
+        t = time.time() - self.train_time_start
         with open(self.csv, "a") as f:
-            f.write(s + ("%23.5g," * n % tuple([self.epoch + 1] + vals)).rstrip(",") + "\n")
+            f.write(s + ("%.6g," * n % tuple([self.epoch + 1, t] + vals)).rstrip(",") + "\n")
 
     def plot_metrics(self):
         """Plot and display metrics visually."""
@@ -720,7 +747,12 @@ class BaseTrainer:
                 resume = True
                 self.args = get_cfg(ckpt_args)
                 self.args.model = self.args.resume = str(last)  # reinstate model
-                for k in "imgsz", "batch", "device":  # allow arg updates to reduce memory or update device on resume
+                for k in (
+                    "imgsz",
+                    "batch",
+                    "device",
+                    "close_mosaic",
+                ):  # allow arg updates to reduce memory or update device on resume
                     if k in overrides:
                         setattr(self.args, k, overrides[k])
 
@@ -764,7 +796,7 @@ class BaseTrainer:
             self.train_loader.dataset.mosaic = False
         if hasattr(self.train_loader.dataset, "close_mosaic"):
             LOGGER.info("Closing dataloader mosaic")
-            self.train_loader.dataset.close_mosaic(hyp=self.args)
+            self.train_loader.dataset.close_mosaic(hyp=copy(self.args))
 
     def build_optimizer(self, model, name="auto", lr=0.001, momentum=0.9, decay=1e-5, iterations=1e5):
         """
@@ -792,7 +824,7 @@ class BaseTrainer:
                 f"ignoring 'lr0={self.args.lr0}' and 'momentum={self.args.momentum}' and "
                 f"determining best 'optimizer', 'lr0' and 'momentum' automatically... "
             )
-            nc = getattr(model, "nc", 10)  # number of classes
+            nc = self.data.get("nc", 10)  # number of classes
             lr_fit = round(0.002 * 5 / (4 + nc), 6)  # lr0 fit equation to 6 decimal places
             name, lr, momentum = ("SGD", 0.01, 0.9) if iterations > 10000 else ("AdamW", lr_fit, 0.9)
             self.args.warmup_bias_lr = 0.0  # no higher than 0.01 for Adam
@@ -807,6 +839,8 @@ class BaseTrainer:
                 else:  # weight (with decay)
                     g[0].append(param)
 
+        optimizers = {"Adam", "Adamax", "AdamW", "NAdam", "RAdam", "RMSProp", "SGD", "auto"}
+        name = {x.lower(): x for x in optimizers}.get(name.lower())
         if name in {"Adam", "Adamax", "AdamW", "NAdam", "RAdam"}:
             optimizer = getattr(optim, name, optim.Adam)(g[2], lr=lr, betas=(momentum, 0.999), weight_decay=0.0)
         elif name == "RMSProp":
@@ -815,15 +849,132 @@ class BaseTrainer:
             optimizer = optim.SGD(g[2], lr=lr, momentum=momentum, nesterov=True)
         else:
             raise NotImplementedError(
-                f"Optimizer '{name}' not found in list of available optimizers "
-                f"[Adam, AdamW, NAdam, RAdam, RMSProp, SGD, auto]."
-                "To request support for addition optimizers please visit https://github.com/ultralytics/ultralytics."
+                f"Optimizer '{name}' not found in list of available optimizers {optimizers}. "
+                "Request support for addition optimizers at https://github.com/ultralytics/ultralytics."
             )
 
         optimizer.add_param_group({"params": g[0], "weight_decay": decay})  # add g0 with weight_decay
         optimizer.add_param_group({"params": g[1], "weight_decay": 0.0})  # add g1 (BatchNorm2d weights)
         LOGGER.info(
             f"{colorstr('optimizer:')} {type(optimizer).__name__}(lr={lr}, momentum={momentum}) with parameter groups "
-            f'{len(g[1])} weight(decay=0.0), {len(g[0])} weight(decay={decay}), {len(g[2])} bias(decay=0.0)'
+            f"{len(g[1])} weight(decay=0.0), {len(g[0])} weight(decay={decay}), {len(g[2])} bias(decay=0.0)"
         )
         return optimizer
+
+    ################# EWC
+    def preprare_fisher(self, json_path=None):  
+        self.setup_model() 
+        self.params = {n: p for n, p in self.model.named_parameters() if p.requires_grad}  
+        self._means = {}
+        for n, p in deepcopy(self.params).items():
+            self._means[n] = p.data
+
+        if json_path is not None:
+            with open(json_path, "r") as f:
+                precision_matrices = json.load(f)
+            self._precision_matrices = {key: torch.tensor(value).to('cuda') for key, value in precision_matrices.items()}
+        else:    
+            self._precision_matrices = self._diag_fisher(world_size=1)
+
+
+    def _diag_fisher(self, world_size):
+        """Train completed, evaluate and plot if specified by arguments."""
+        if world_size > 1:
+            self._setup_ddp(world_size)
+        self._setup_train(world_size)
+
+        nb = len(self.train_loader)  # number of batches
+        nw = max(round(self.args.warmup_epochs * nb), 100) if self.args.warmup_epochs > 0 else -1  # warmup iterations
+        last_opt_step = -1
+        self.epoch_time = None
+        self.epoch_time_start = time.time()
+        self.train_time_start = time.time()
+        self.run_callbacks("on_train_start")
+
+        # LOGGER.info(
+        #     f"Image sizes {self.args.imgsz} train, {self.args.imgsz} val\n"
+        #     f"Using {self.train_loader.num_workers * (world_size or 1)} dataloader workers\n"
+        #     f"Logging results to {colorstr('bold', self.save_dir)}\n"
+        #     f"Starting training for " + (f"{self.args.time} hours..." if self.args.time else f"{self.epochs} epochs...")
+        # )
+        # if self.args.close_mosaic:
+        #     base_idx = (self.epochs - self.args.close_mosaic) * nb
+        #     self.plot_idx.extend([base_idx, base_idx + 1, base_idx + 2])
+
+        epoch = 1
+        self.optimizer.zero_grad()  # zero any resumed gradients to ensure stability on train start
+        self.epoch = epoch
+        self.run_callbacks("on_train_epoch_start")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # suppress 'Detected lr_scheduler.step() before optimizer.step()'
+            self.scheduler.step()
+
+        self.model.eval()
+        if RANK != -1:
+            self.train_loader.sampler.set_epoch(epoch)
+        pbar = enumerate(self.train_loader)
+        # Update dataloader attributes (optional)
+        if epoch == (self.epochs - self.args.close_mosaic):
+            self._close_dataloader_mosaic()
+            self.train_loader.reset()
+
+        if RANK in {-1, 0}:
+            LOGGER.info(self.progress_string())
+            pbar = TQDM(enumerate(self.train_loader), total=nb)
+        # self.tloss = None
+
+        precision_matrices = {}
+        for n, p in deepcopy(self.params).items():
+            p.data.zero_()
+            precision_matrices[n] = p.data
+
+        for i, batch in pbar:
+            self.run_callbacks("on_train_batch_start")
+            # Warmup
+            ni = i + nb * epoch
+            if ni <= nw:
+                xi = [0, nw]  # x interp
+                self.accumulate = max(1, int(np.interp(ni, xi, [1, self.args.nbs / self.batch_size]).round()))
+                for j, x in enumerate(self.optimizer.param_groups):
+                    # Bias lr falls from 0.1 to lr0, all other lrs rise from 0.0 to lr0
+                    x["lr"] = np.interp(
+                        ni, xi, [self.args.warmup_bias_lr if j == 0 else 0.0, x["initial_lr"] * self.lf(epoch)]
+                    )
+                    if "momentum" in x:
+                        x["momentum"] = np.interp(ni, xi, [self.args.warmup_momentum, self.args.momentum])
+
+            # Forward
+            with autocast(self.amp):
+                batch = self.preprocess_batch(batch)
+                self.loss, self.loss_items = self.model(batch)
+                if RANK != -1:
+                    self.loss *= world_size
+
+                # self.tloss = (
+                #     (self.tloss * i + self.loss_items) / (i + 1) if self.tloss is not None else self.loss_items
+                # )
+
+            # Backward
+            self.scaler.scale(self.loss).backward()
+            for n, p in self.model.named_parameters():
+                if p.grad is not None:
+                    # Replace NaN with 0, +Inf with large positive value, -Inf with large negative value
+                    p.grad.data = torch.nan_to_num(p.grad.data, nan=0.0, posinf=1.0, neginf=-1.0)
+                    precision_matrices[n].data += (p.grad.data ** 2) / len(pbar)
+            
+            precision_matrices = {n: p for n, p in precision_matrices.items()}
+
+            if ni - last_opt_step >= self.accumulate:
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=10.0)  # clip gradients
+                last_opt_step = ni
+
+        return precision_matrices
+            
+            
+    def penalty(self, model):
+        loss = count = 0
+        for n, p in model.named_parameters():
+            count += 1
+            if p.requires_grad:
+                loss += (self._precision_matrices[n] * ((p - self._means[n]) ** 2)).mean()
+        return loss / count
